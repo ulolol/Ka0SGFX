@@ -31,6 +31,7 @@ class RootDriverManager(
         private const val TAG = "KaosGFX-Root"
         private const val KAOS_ROOT_DIR = "/data/adb/kaosgfx"
         private const val STOCK_PROP_FILE = "$KAOS_ROOT_DIR/stock_driver_prop"
+        private const val STAGED_CARRIER_FILES = "$KAOS_ROOT_DIR/staged_carrier_files"
 
         private val CANDIDATE_CARRIERS = listOf(
             "com.google.android.apps.wellbeing",
@@ -75,8 +76,18 @@ class RootDriverManager(
     }
 
     private fun runDirectSu(script: String): ShellResult {
+        val suRes = executeRootBinary("su", script)
+        if (suRes.isSuccess) return suRes
+        if (File("/product/bin/vsu").exists()) {
+            val vsuRes = executeRootBinary("/product/bin/vsu", script)
+            if (vsuRes.isSuccess) return vsuRes
+        }
+        return suRes
+    }
+
+    private fun executeRootBinary(binary: String, script: String): ShellResult {
         return try {
-            val proc = ProcessBuilder("su", "-c", script)
+            val proc = ProcessBuilder(binary, "-c", script)
                 .redirectErrorStream(false)
                 .start()
             val stdout = proc.inputStream.bufferedReader().use { it.readText() }
@@ -84,17 +95,47 @@ class RootDriverManager(
             val exitCode = proc.waitFor()
             ShellResult(exitCode, stdout.trim(), stderr.trim())
         } catch (e: Exception) {
-            ShellResult(-1, "", e.message ?: "su execution failed")
+            ShellResult(-1, "", e.message ?: "$binary execution failed")
         }
     }
+
+    private fun resetpropFunctionShell(): String = """
+        kaos_resetprop() {
+            if [ -x /data/adb/ksu/bin/resetprop ]; then
+                /data/adb/ksu/bin/resetprop "${'$'}@"
+            elif [ -x /data/adb/kaosroot/bin/resetprop ]; then
+                /data/adb/kaosroot/bin/resetprop "${'$'}@"
+            elif [ -x /data/adb/axeron/bin/resetprop ]; then
+                /data/adb/axeron/bin/resetprop "${'$'}@"
+            elif [ -x /data/adb/ap/bin/resetprop ]; then
+                /data/adb/ap/bin/resetprop "${'$'}@"
+            elif command -v magisk >/dev/null 2>&1; then
+                magisk resetprop "${'$'}@"
+            elif command -v resetprop >/dev/null 2>&1; then
+                resetprop "${'$'}@"
+            else
+                echo "No resetprop binary found" >&2
+                return 1
+            fi
+        }
+    """.trimIndent()
 
     suspend fun detectRootStatus(): RootStatus = withContext(Dispatchers.IO) {
         val probeScript = """
             id
-            if [ -x /data/adb/ksud ]; then
-                /data/adb/ksud -V 2>/dev/null || echo "KernelSU"
+            if [ -x /product/bin/vsu ] || [ -d /data/adb/kaosroot ]; then
+                VSU_VER=$(/product/bin/vsu -v 2>/dev/null || true)
+                if [ -n "${'$'}VSU_VER" ]; then
+                    echo "Ka0SRooT (${'$'}VSU_VER)"
+                else
+                    echo "Ka0SRooT"
+                fi
+            elif [ -x /data/adb/ksud ]; then
+                KVER=$(/data/adb/ksud -V 2>/dev/null || true)
+                if [ -n "${'$'}KVER" ]; then echo "${'$'}KVER"; else echo "KernelSU"; fi
             elif command -v ksud >/dev/null 2>&1; then
-                ksud -V 2>/dev/null
+                KVER=$(ksud -V 2>/dev/null || true)
+                if [ -n "${'$'}KVER" ]; then echo "${'$'}KVER"; else echo "KernelSU"; fi
             elif command -v magisk >/dev/null 2>&1; then
                 echo "Magisk $(magisk -v 2>/dev/null)"
             elif [ -x /data/adb/apd ]; then
@@ -133,6 +174,7 @@ class RootDriverManager(
         val lines = output.lines().map { it.trim() }.filter { it.isNotEmpty() }
         val providerLine = lines.drop(1).firstOrNull { !it.startsWith("DRV0=") && !it.startsWith("STOCK=") } ?: "Root"
         val provider = when {
+            providerLine.contains("Ka0SRooT", ignoreCase = true) -> providerLine
             providerLine.contains("ksud", ignoreCase = true) -> {
                 val ver = providerLine.substringAfter("ksud", "").trim()
                 if (ver.isNotEmpty()) "KernelSU Next ($ver)" else "KernelSU Next"
@@ -254,17 +296,26 @@ class RootDriverManager(
             return@withContext Result.failure(RuntimeException("Failed to extract Vulkan .so from ${driverZip.name}: ${e.message}", e))
         }
 
-        // 2. Stage extracted .so to world-accessible path or copy directly via su from our app cache path.
-        // Note: In Android's GraphicsEnvironment updatable-driver path, BOTH libvulkan.so and libEGL.so
-        // switch to the carrier's linker namespace. Since custom Turnip/AdrenoTools zips only ship a
-        // Vulkan ICD (vulkan.*.so) and no standalone GLES driver, ANGLE must be enabled for opted-in
-        // packages so libEGL.so routes OpenGL ES calls onto the custom Vulkan driver instead of aborting.
+        // 2. Stage extracted .so and native Adreno GLES companion libraries into the carrier namespace.
+        // In Android's GraphicsEnvironment updatable-driver path, BOTH libvulkan.so and libEGL.so
+        // switch to the carrier's linker namespace. Since Turnip zips only ship a Vulkan ICD,
+        // devices without ANGLE (or when ANGLE is disabled) need /vendor/lib64/egl/*.so and their
+        // non-LLNDK/non-VNDKSP /vendor/lib64 dependencies staged alongside vulkan.adreno.so.
         val srcPath = extractedSo.absolutePath
-        updateAngleSettingRoot(packageName, AngleDriverType.ANGLE)
+        val angleAvailable = isAngleAvailableRoot()
+        val effectiveAngle = enableAngle && angleAvailable
+        if (enableAngle && !angleAvailable) {
+            Log.w(TAG, "ANGLE requested for $packageName, but no ANGLE driver is available on this device; keeping native Adreno GLES.")
+        }
+        updateAngleSettingRoot(packageName, if (effectiveAngle) AngleDriverType.ANGLE else AngleDriverType.DEFAULT)
         writeRootDriverConfigs(packageName, configJson)
 
+        val seContext = if (carrier.requiresOverlayMount) "u:object_r:system_file:s0" else "u:object_r:apk_data_file:s0"
+        val resetpropFn = resetpropFunctionShell()
         val script = """
             set -e
+            $resetpropFn
+
             mkdir -p "$KAOS_ROOT_DIR/drivers/$packageName/hal_override"
             mkdir -p "/data/local/tmp/kaosgfx/$packageName"
             mkdir -p "/sdcard/Download/KaosGFX/configs"
@@ -296,7 +347,31 @@ class RootDriverManager(
             fi
 
             mkdir -p "${carrier.libArm64Dir}"
-            rm -f "${carrier.libArm64Dir}/"*.so 2>/dev/null || true
+            rm -f "${carrier.libArm64Dir}/"vulkan.*.so 2>/dev/null || true
+            : > "$STAGED_CARRIER_FILES.tmp"
+
+            stage_carrier_lib() {
+                SRC_LIB="${'$'}1"
+                DST_NAME="${'$'}2"
+                DST_LIB="${carrier.libArm64Dir}/${'$'}DST_NAME"
+                [ -f "${'$'}SRC_LIB" ] || return 0
+                NEED_COPY=1
+                if [ -f "${'$'}DST_LIB" ]; then
+                    SRC_SZ=$(wc -c < "${'$'}SRC_LIB" 2>/dev/null || echo -1)
+                    DST_SZ=$(wc -c < "${'$'}DST_LIB" 2>/dev/null || echo -2)
+                    if [ "${'$'}SRC_SZ" = "${'$'}DST_SZ" ]; then
+                        NEED_COPY=0
+                    fi
+                fi
+                if [ "${'$'}NEED_COPY" = "1" ]; then
+                    cp -fL "${'$'}SRC_LIB" "${'$'}DST_LIB"
+                fi
+                chown system:system "${'$'}DST_LIB"
+                chmod 755 "${'$'}DST_LIB"
+                chcon $seContext "${'$'}DST_LIB" 2>/dev/null || true
+                echo "${'$'}DST_NAME" >> "$STAGED_CARRIER_FILES.tmp"
+            }
+
             VK_HW=$(getprop ro.hardware.vulkan)
             [ -z "${'$'}VK_HW" ] && VK_HW="adreno"
             BOARD_PLT=$(getprop ro.board.platform)
@@ -304,28 +379,69 @@ class RootDriverManager(
             cp -f "$srcPath" "${carrier.libArm64Dir}/vulkan.${'$'}VK_HW.so"
             chown system:system "${carrier.libArm64Dir}/vulkan.${'$'}VK_HW.so"
             chmod 755 "${carrier.libArm64Dir}/vulkan.${'$'}VK_HW.so"
+            chcon $seContext "${carrier.libArm64Dir}/vulkan.${'$'}VK_HW.so" 2>/dev/null || true
+            echo "vulkan.${'$'}VK_HW.so" >> "$STAGED_CARRIER_FILES.tmp"
 
             if [ -n "${'$'}BOARD_PLT" ] && [ "${'$'}BOARD_PLT" != "${'$'}VK_HW" ]; then
                 cp -f "$srcPath" "${carrier.libArm64Dir}/vulkan.${'$'}BOARD_PLT.so"
                 chown system:system "${carrier.libArm64Dir}/vulkan.${'$'}BOARD_PLT.so"
                 chmod 755 "${carrier.libArm64Dir}/vulkan.${'$'}BOARD_PLT.so"
+                chcon $seContext "${carrier.libArm64Dir}/vulkan.${'$'}BOARD_PLT.so" 2>/dev/null || true
+                echo "vulkan.${'$'}BOARD_PLT.so" >> "$STAGED_CARRIER_FILES.tmp"
             fi
 
-            if [ "${carrier.requiresOverlayMount}" = "true" ]; then
-                chcon -R u:object_r:system_file:s0 "${carrier.libArm64Dir}" 2>/dev/null || true
-            else
-                chcon -R u:object_r:apk_data_file:s0 "${carrier.libArm64Dir}" 2>/dev/null || true
+            # Stage native Adreno GLES driver + shader compiler + transitive /vendor/lib64 deps
+            if [ "${effectiveAngle}" != "true" ]; then
+                for f in /vendor/lib64/egl/*.so; do
+                    [ -f "${'$'}f" ] || continue
+                    stage_carrier_lib "${'$'}f" "$(basename "${'$'}f")"
+                done
+                for lib in libadreno_utils.so libgsl.so libllvm-glnext.so libllvm-qgl.so libllvm-qcom.so libadreno_app_profiles.so libq3dtools_adreno.so libq3dtools_esx.so vendor.qti.hardware.display.mapper@2.0.so vendor.qti.hardware.display.mapper@3.0.so vendor.qti.hardware.display.mapper@4.0.so vendor.qti.hardware.display.mapperextensions@1.0.so vendor.qti.hardware.display.mapperextensions@1.1.so vendor.qti.qspmhal@1.0.so; do
+                    if [ -f "/vendor/lib64/${'$'}lib" ]; then
+                        stage_carrier_lib "/vendor/lib64/${'$'}lib" "${'$'}lib"
+                    fi
+                done
+
+                if command -v readelf >/dev/null 2>&1; then
+                    VNDK_VER=$(getprop ro.vndk.version)
+                    EXCL_FILE="$KAOS_ROOT_DIR/.vndk_excl"
+                    : > "${'$'}EXCL_FILE"
+                    if [ -n "${'$'}VNDK_VER" ]; then
+                        cat "/apex/com.android.vndk.v${'$'}VNDK_VER/etc/llndk.libraries.${'$'}VNDK_VER.txt" "/apex/com.android.vndk.v${'$'}VNDK_VER/etc/vndksp.libraries.${'$'}VNDK_VER.txt" 2>/dev/null > "${'$'}EXCL_FILE" || true
+                    fi
+                    for pass in 1 2 3; do
+                        ADDED=0
+                        for staged_name in $(sort -u "$STAGED_CARRIER_FILES.tmp"); do
+                            case "${'$'}staged_name" in
+                                vulkan.*) continue ;;
+                            esac
+                            STAGED_PATH="${carrier.libArm64Dir}/${'$'}staged_name"
+                            [ -f "${'$'}STAGED_PATH" ] || continue
+                            for dep in $(readelf -d "${'$'}STAGED_PATH" 2>/dev/null | grep '(NEEDED)' | sed -n 's/.*\[\(.*\)\].*/\1/p'); do
+                                if grep -qxF "${'$'}dep" "${'$'}EXCL_FILE" 2>/dev/null; then
+                                    continue
+                                fi
+                                if [ ! -f "${carrier.libArm64Dir}/${'$'}dep" ] && [ -f "/vendor/lib64/${'$'}dep" ]; then
+                                    stage_carrier_lib "/vendor/lib64/${'$'}dep" "${'$'}dep"
+                                    ADDED=1
+                                fi
+                            done
+                        done
+                        [ "${'$'}ADDED" = "0" ] && break
+                    done
+                    rm -f "${'$'}EXCL_FILE"
+                fi
             fi
 
-            # Point ro.gfx.driver.0 to the carrier package via resetprop
-            if [ -x /data/adb/ksu/bin/resetprop ]; then
-                /data/adb/ksu/bin/resetprop ro.gfx.driver.0 "${carrier.packageName}"
-            elif [ -x /data/adb/ap/bin/resetprop ]; then
-                /data/adb/ap/bin/resetprop ro.gfx.driver.0 "${carrier.packageName}"
-            elif command -v magisk >/dev/null 2>&1; then
-                magisk resetprop ro.gfx.driver.0 "${carrier.packageName}"
-            elif command -v resetprop >/dev/null 2>&1; then
-                resetprop ro.gfx.driver.0 "${carrier.packageName}"
+            sort -u "$STAGED_CARRIER_FILES.tmp" > "$STAGED_CARRIER_FILES"
+            rm -f "$STAGED_CARRIER_FILES.tmp"
+
+            # Point ro.gfx.driver.0 to the carrier package via resetprop and verify it took effect
+            kaos_resetprop ro.gfx.driver.0 "${carrier.packageName}"
+            ACTUAL_DRV0=$(getprop ro.gfx.driver.0)
+            if [ "${'$'}ACTUAL_DRV0" != "${carrier.packageName}" ]; then
+                echo "Failed to set ro.gfx.driver.0 (expected ${carrier.packageName}, got '${'$'}ACTUAL_DRV0')" >&2
+                exit 1
             fi
 
             # Opt-in the target package in Settings.Global.updatable_driver_production_opt_in_apps
@@ -373,8 +489,12 @@ class RootDriverManager(
     suspend fun removeRootDriver(packageName: String): Result<Unit> = withContext(Dispatchers.IO) {
         val carrier = resolveCarrierPackage().getOrNull()
         val carrierLibDir = carrier?.libArm64Dir ?: ""
+        val seContext = if (carrier?.requiresOverlayMount == true) "u:object_r:system_file:s0" else "u:object_r:apk_data_file:s0"
+        val resetpropFn = resetpropFunctionShell()
 
         val script = """
+            $resetpropFn
+
             # Remove package from updatable_driver_production_opt_in_apps
             CUR_OPT_IN=$(settings get global updatable_driver_production_opt_in_apps)
             [ "${'$'}CUR_OPT_IN" = "null" ] && CUR_OPT_IN=""
@@ -391,24 +511,27 @@ class RootDriverManager(
             rm -f "/sdcard/Download/KaosGFX/configs/$packageName.json"
             rm -rf "/sdcard/Android/data/$packageName/files/kaosgfx"
 
-            # If no apps remain opted in, clean carrier dir and restore stock ro.gfx.driver.0
+            # If no apps remain opted in, clean staged carrier files and restore stock ro.gfx.driver.0
             if [ -z "${'$'}NEW_OPT_IN" ]; then
                 if [ -n "$carrierLibDir" ]; then
                     rm -f "$carrierLibDir"/vulkan.*.so 2>/dev/null || true
+                    if [ -f "$STAGED_CARRIER_FILES" ]; then
+                        while IFS= read -r fname; do
+                            [ -n "${'$'}fname" ] && rm -f "$carrierLibDir/${'$'}fname" 2>/dev/null || true
+                        done < "$STAGED_CARRIER_FILES"
+                    fi
                 fi
+                rm -f "$STAGED_CARRIER_FILES"
                 if [ -f "$STOCK_PROP_FILE" ]; then
                     STOCK_DRV=$(cat "$STOCK_PROP_FILE")
+                    rm -f "$STOCK_PROP_FILE"
                     if [ -n "${'$'}STOCK_DRV" ]; then
-                        if [ -x /data/adb/ksu/bin/resetprop ]; then
-                            /data/adb/ksu/bin/resetprop ro.gfx.driver.0 "${'$'}STOCK_DRV"
-                        elif [ -x /data/adb/ap/bin/resetprop ]; then
-                            /data/adb/ap/bin/resetprop ro.gfx.driver.0 "${'$'}STOCK_DRV"
-                        elif command -v magisk >/dev/null 2>&1; then
-                            magisk resetprop ro.gfx.driver.0 "${'$'}STOCK_DRV"
-                        elif command -v resetprop >/dev/null 2>&1; then
-                            resetprop ro.gfx.driver.0 "${'$'}STOCK_DRV"
-                        fi
+                        kaos_resetprop ro.gfx.driver.0 "${'$'}STOCK_DRV" || true
+                    else
+                        kaos_resetprop -d ro.gfx.driver.0 2>/dev/null || true
                     fi
+                else
+                    kaos_resetprop -d ro.gfx.driver.0 2>/dev/null || true
                 fi
             else
                 # Another app is still opted in: ensure its staged driver is active in carrierLibDir
@@ -416,10 +539,17 @@ class RootDriverManager(
                 if [ -n "${'$'}LAST_PKG" ] && [ -f "$KAOS_ROOT_DIR/drivers/${'$'}LAST_PKG/vulkan.adreno.so" ] && [ -n "$carrierLibDir" ]; then
                     VK_HW=$(getprop ro.hardware.vulkan)
                     [ -z "${'$'}VK_HW" ] && VK_HW="adreno"
+                    BOARD_PLT=$(getprop ro.board.platform)
                     cp -f "$KAOS_ROOT_DIR/drivers/${'$'}LAST_PKG/vulkan.adreno.so" "$carrierLibDir/vulkan.${'$'}VK_HW.so"
                     chown system:system "$carrierLibDir/vulkan.${'$'}VK_HW.so"
                     chmod 755 "$carrierLibDir/vulkan.${'$'}VK_HW.so"
-                    chcon u:object_r:apk_data_file:s0 "$carrierLibDir/vulkan.${'$'}VK_HW.so" 2>/dev/null || true
+                    chcon $seContext "$carrierLibDir/vulkan.${'$'}VK_HW.so" 2>/dev/null || true
+                    if [ -n "${'$'}BOARD_PLT" ] && [ "${'$'}BOARD_PLT" != "${'$'}VK_HW" ]; then
+                        cp -f "$KAOS_ROOT_DIR/drivers/${'$'}LAST_PKG/vulkan.adreno.so" "$carrierLibDir/vulkan.${'$'}BOARD_PLT.so"
+                        chown system:system "$carrierLibDir/vulkan.${'$'}BOARD_PLT.so"
+                        chmod 755 "$carrierLibDir/vulkan.${'$'}BOARD_PLT.so"
+                        chcon $seContext "$carrierLibDir/vulkan.${'$'}BOARD_PLT.so" 2>/dev/null || true
+                    fi
                 fi
             fi
 
@@ -435,6 +565,19 @@ class RootDriverManager(
         } else {
             Result.failure(RuntimeException("Failed removing root driver for $packageName: ${res.combined}"))
         }
+    }
+
+    suspend fun isAngleAvailableRoot(): Boolean = withContext(Dispatchers.IO) {
+        val res = execRoot(
+            """
+            if pm path com.android.angle >/dev/null 2>&1; then
+                echo "ANGLE_OK"
+            elif ls /system/lib64/egl/libEGL_angle.so /vendor/lib64/egl/libEGL_angle.so /system_ext/lib64/egl/libEGL_angle.so /apex/*/lib64/libEGL_angle.so >/dev/null 2>&1; then
+                echo "ANGLE_OK"
+            fi
+            """.trimIndent()
+        )
+        res.isSuccess && res.stdout.contains("ANGLE_OK")
     }
 
     suspend fun getOptedInRootPackages(): Set<String> = withContext(Dispatchers.IO) {

@@ -280,3 +280,36 @@ KaosGFX (`dev.kaos.kaosgfx`) is an open-source, non-root graphics driver manager
 - **Why**: `GamesScreen.kt` and `GameDetailSheet.kt` used `(game.icon as? BitmapDrawable)?.bitmap`, which returns `null` on Android 8.0+ for all apps using `AdaptiveIconDrawable`, `VectorDrawable`, or `LayerDrawable`.
 - **Fix (`GameScanner.kt`)**:
   - Added `drawableToBitmapDrawable()` in `GameScanner.scanGames()` (on `Dispatchers.IO`) to rasterize any `Drawable` (`AdaptiveIconDrawable`, `VectorDrawable`, `LayerDrawable`, `BitmapDrawable`) onto an `ARGB_8888` `BitmapDrawable` so all app icons render properly across `GamesScreen` and `GameDetailSheet`.
+
+---
+
+## 2026-12-14 — Vivo X60 (`V2045` / Android 14 / `Ka0SRooT`) Root Zero-Patch Fixes (Branch `feat/vivox60-kaosroot`)
+
+### Empirical Diagnosis on Device (`9631538781000E2`, SM8250 / Adreno 650 v3)
+1. **Empty `ro.gfx.driver.0` & Missing `resetprop` Path**:
+   - On Vivo X60 (Android 14, SDK 34), `ro.gfx.driver.0` is unset by default (only `ro.gfx.driver.1=com.qualcomm.qti.gpudrivers.kona.api30` is present).
+   - `dexdump` inspection of `/system/framework/framework.jar` (`android.os.GraphicsEnvironment.chooseDriverInternal`) confirmed that `updatable_driver_production_opt_in_apps` returns `null` (`"Updatable production driver is not supported on the device."`) whenever `ro.gfx.driver.0` is empty.
+   - `RootDriverManager.kt` previously only searched `/data/adb/ksu/bin/resetprop`, `/data/adb/ap/bin/resetprop`, `magisk`, and `PATH` (`command -v resetprop`), missing `/data/adb/axeron/bin/resetprop` installed alongside `Ka0SRooT` and silently outputting `ROOT_APPLY_OK` without verifying `getprop ro.gfx.driver.0`.
+2. **Forced ANGLE Without ANGLE Binaries & Missing Native Adreno GLES Companion Libraries**:
+   - Vivo X60 ships zero ANGLE libraries (`com.android.angle` and `libEGL_angle.so` are absent), yet `RootDriverManager.kt` unconditionally forced `angle_gl_driver_selection_values=angle` and cleared `<carrier>/lib/arm64/*.so` while staging only `vulkan.adreno.so`/`vulkan.kona.so`.
+   - Because `GraphicsEnvironment` switches both `libvulkan.so` and `libEGL.so` to `<carrier>/lib/arm64/` (`UPDATABLE_GFX_DRIVER` namespace), native Adreno GLES (`/vendor/lib64/egl/*.so`) and its non-LLNDK/non-VNDKSP `/vendor/lib64/*.so` transitive `DT_NEEDED` closure (`libadreno_utils.so`, `libgsl.so`, `libllvm-glnext.so`, `libadreno_app_profiles.so`, `vendor.qti.hardware.display.mapper@*.so`, `vendor.qti.hardware.display.mapperextensions@*.so`, `vendor.qti.qspmhal@1.0.so`) must be staged into the carrier namespace when ANGLE is absent or disabled.
+3. **`Ka0SRooT` Detection, Fallback & Cleanup Hygiene**:
+   - `detectRootStatus()` previously checked `/data/adb/ksud -V` first, which exits `0` with empty stdout under `Ka0SRooT`'s `ksud` shim.
+   - `removeRootDriver()` did not delete `ro.gfx.driver.0` when `stock_driver_prop` was absent (because `ro.gfx.driver.0` started empty).
+
+### Changes Implemented (Separate Branch `feat/vivox60-kaosroot`, `main` Untouched)
+- **`RootDriverManager.kt`**:
+  - Added `/product/bin/vsu` fallback in `runDirectSu()`, and `Ka0SRooT` detection before the `ksud` shim in `detectRootStatus()`.
+  - Added `kaos_resetprop()` shell resolver covering `/data/adb/ksu/bin/resetprop`, `/data/adb/kaosroot/bin/resetprop`, `/data/adb/axeron/bin/resetprop`, `/data/adb/ap/bin/resetprop`, `magisk resetprop`, and `PATH` `resetprop`, with strict post-write `getprop ro.gfx.driver.0` verification and `-d` cleanup on full restore.
+  - Added `isAngleAvailableRoot()` so ANGLE is only enabled when both requested and present on the device; otherwise defaults to native Adreno GLES.
+  - Staged `/vendor/lib64/egl/*.so` and transitive non-LLNDK/non-VNDKSP `/vendor/lib64/*.so` `DT_NEEDED` libraries into `<carrier>/lib/arm64/` (tracked in `/data/adb/kaosgfx/staged_carrier_files` for safe cleanup without deleting pre-existing carrier files).
+- **`PrivilegedService.kt`**:
+  - Added `/product/bin/vsu` fallback in `hasShellRootAccess()` and `execRootScript()`.
+
+### Live Verification on Vivo X60 (`9631538781000E2`, Android 14 / `Ka0SRooT`)
+- Built and ran `./gradlew :spike:vkprobe:assembleDebug && ./gradlew testDebugUnitTest :app:assembleDebug` (`BUILD SUCCESSFUL`).
+- Installed `app-debug.apk` on `9631538781000E2`; KaosGFX detected `Ka0SRooT (1.0:Ka0SRooT)` and `Qualcomm Adreno 650 (A6xx)`.
+- Applied `Turnip-Rutabaga-v3.zip` to `de.saschawillems.vulkancapsviewer` via the KaosGFX UI:
+  - Verified `ro.gfx.driver.0` = `com.google.android.apps.wellbeing`, `updatable_driver_production_opt_in_apps` = `de.saschawillems.vulkancapsviewer`, and `angle_gl_driver_selection_pkgs` = `null`.
+  - Launched `de.saschawillems.vulkancapsviewer` (PID `15433`): verified `vulkan.adreno.so` + native Adreno GLES libs (`libGLESv2_adreno.so`, `libgsl.so`, `libllvm-glnext.so`, etc.) loaded from the `wellbeing` carrier namespace, `MESA` initialized cleanly, and Vulkan Hardware Capability Viewer rendered `deviceName: Rutabaga Adreno (TM) 650`, `apiVersion: 1.3.359`, `driverVersion: 26.2.99` without crashing.
+- Restored to stock via KaosGFX UI: verified `ro.gfx.driver.0` deleted (`""`), `updatable_driver_production_opt_in_apps` cleared (`null`), and all staged `.so` files removed from `wellbeing/lib/arm64`.

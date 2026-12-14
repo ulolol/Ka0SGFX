@@ -329,7 +329,12 @@ class PrivilegedService : IPrivilegedService.Stub() {
         if (Process.myUid() == 0) return true
         return try {
             val res = executeCommand(listOf("su", "-c", "id"))
-            res.exitCode == 0 && res.stdout.contains("uid=0")
+            if (res.exitCode == 0 && res.stdout.contains("uid=0")) return true
+            if (File("/product/bin/vsu").canExecute()) {
+                val vsuRes = executeCommand(listOf("/product/bin/vsu", "-c", "id"))
+                return vsuRes.exitCode == 0 && vsuRes.stdout.contains("uid=0")
+            }
+            false
         } catch (e: Exception) {
             false
         }
@@ -337,13 +342,16 @@ class PrivilegedService : IPrivilegedService.Stub() {
 
     override fun execRootScript(script: String): String {
         return try {
-            val cmd = if (Process.myUid() == 0) {
-                listOf("/system/bin/sh", "-c", script)
-            } else {
-                listOf("su", "-c", script)
+            if (Process.myUid() == 0) {
+                val res = executeCommand(listOf("/system/bin/sh", "-c", script))
+                return "${res.exitCode}\n${res.stdout}\n${res.stderr}".trimEnd()
             }
-            val res = executeCommand(cmd)
-            "${res.exitCode}\n${res.stdout}\n${res.stderr}".trimEnd()
+            val suRes = executeCommand(listOf("su", "-c", script))
+            if (suRes.exitCode == 0 || !File("/product/bin/vsu").canExecute()) {
+                return "${suRes.exitCode}\n${suRes.stdout}\n${suRes.stderr}".trimEnd()
+            }
+            val vsuRes = executeCommand(listOf("/product/bin/vsu", "-c", script))
+            "${vsuRes.exitCode}\n${vsuRes.stdout}\n${vsuRes.stderr}".trimEnd()
         } catch (e: Exception) {
             "-1\n${e.message ?: "Exception"}"
         }

@@ -5,7 +5,15 @@ plugins {
 android {
     namespace = "dev.kaos.kaosgfx.spike.vkprobe"
     compileSdk = 36
-    ndkVersion = "27.2.12479018"
+    ndkVersion = rootProject.file("local.properties")
+        .takeIf { it.exists() }
+        ?.readLines()
+        ?.firstOrNull { it.trimStart().startsWith("ndk.dir=") }
+        ?.substringAfter("=")
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?.let { file(it).name }
+        ?: "27.2.12479018"
 
     defaultConfig {
         applicationId = "dev.kaos.kaosgfx.spike.vkprobe"
